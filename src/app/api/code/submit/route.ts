@@ -1,88 +1,171 @@
+
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { apiUser } from "@/lib/auth";
-import { awardForSolve, isUnlocked, recordAttempt } from "@/lib/gamification";
-import { runAll, type LangKey } from "@/lib/judge";
+import { guard, isErr } from "@/lib/auth";
+import { judge, supported } from "@/lib/judge0";
+import {
+  applySolve,
+  isUnlocked,
+  nextProblem,
+} from "@/lib/gamification";
 
 const schema = z.object({
-  problemId: z.number().int(),
-  language: z.enum(["python", "cpp", "java"]),
-  code: z.string().min(1).max(50_000),
+  problemId: z.number().int().positive(),
+  language: z.string(),
+  code: z.string().min(1).max(20000),
 });
 
-/** SUBMIT = every test case (sample + hidden). Stores the submission and awards XP on ACCEPTED. */
 export async function POST(req: Request) {
-  const user = await apiUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  const parsed = schema.safeParse(await req.json().catch(() => ({})));
-  if (!parsed.success) return NextResponse.json({ error: "Invalid request" }, { status: 400 });
-  const { problemId, language, code } = parsed.data;
+  const u = await guard();
 
-  const problem = await db.problem.findUnique({ where: { id: problemId }, include: { testCases: true } });
-  if (!problem || !problem.active) return NextResponse.json({ error: "Problem not found" }, { status: 404 });
-  if (user.role !== "ADMIN" && !(await isUnlocked(user.id, problem)))
-    return NextResponse.json({ error: "This level is still locked" }, { status: 403 });
+  if (isErr(u)) return u;
 
-  const starter = (problem.starterCode as Record<string, string>)[language] ?? "";
-  let out;
+  // Validate request JSON
+  let body: unknown;
+
   try {
-    out = await runAll(
-      language as LangKey,
-      code,
-      starter,
-      problem.testCases.map((t) => ({ input: t.input, expected: t.expectedOutput }))
+    body = await req.json();
+  } catch {
+    return NextResponse.json(
+      { error: "Invalid JSON request" },
+      { status: 400 }
     );
-  } catch (e) {
-    return NextResponse.json({ error: (e as Error).message || "Execution service unavailable" }, { status: 502 });
   }
 
-  const submission = await db.submission.create({
-    data: {
-      userId: user.id,
-      problemId,
-      language,
-      code,
-      status: out.status,
-      passed: out.passed,
-      total: out.total,
-      executionTime: out.time,
-      memoryUsed: out.memory,
-    },
-  });
+  const p = schema.safeParse(body);
 
-  const attempts = await db.submission.count({ where: { userId: user.id, problemId } });
+  if (!p.success || !supported(p.data.language)) {
+    return NextResponse.json(
+      { error: "Invalid request" },
+      { status: 400 }
+    );
+  }
 
-  if (out.status === "ACCEPTED") {
-    const award = await awardForSolve(user.id, problemId);
-    return NextResponse.json({
-      submissionId: submission.id,
-      status: out.status,
-      passed: out.passed,
-      total: out.total,
-      time: out.time,
-      attempts,
-      mock: out.mock,
-      award,
+  const { problemId, language, code } = p.data;
+
+  try {
+    const problem = await db.problem.findFirst({
+      where: {
+        id: problemId,
+        active: true,
+      },
+      include: {
+        testCases: {
+          orderBy: { id: "asc" },
+        },
+      },
     });
-  }
 
-  await recordAttempt(user.id, problemId);
-  // Reveal the first failing *visible* case only; hidden cases stay hidden.
-  const failIdx = out.results.findIndex((r) => r.verdict !== "PASSED");
-  const failing = failIdx >= 0 ? problem.testCases[failIdx] : null;
-  return NextResponse.json({
-    submissionId: submission.id,
-    status: out.status,
-    passed: out.passed,
-    total: out.total,
-    time: out.time,
-    attempts,
-    mock: out.mock,
-    error: out.results[failIdx]?.stderr?.slice(0, 800) || "",
-    failing:
-      failing && !failing.hidden
-        ? { input: failing.input, expected: failing.expectedOutput, output: out.results[failIdx].stdout }
-        : null,
-  });
+    if (!problem || !problem.testCases.length) {
+      return NextResponse.json(
+        { error: "Problem not found or has no test cases" },
+        { status: 404 }
+      );
+    }
+
+    if (!(await isUnlocked(u.id, problem))) {
+      return NextResponse.json(
+        { error: "Level locked" },
+        { status: 403 }
+      );
+    }
+
+    // Execute every configured test case, including hidden tests.
+    // Infrastructure errors must NOT become wrong answers.
+    let r;
+
+    try {
+      r = await judge(
+        code,
+        language,
+        problem.testCases.map((test) => ({
+          input: test.input,
+          expectedOutput: test.expectedOutput,
+        }))
+      );
+    } catch (error) {
+      console.error("Judge0 execution error:", error);
+
+      return NextResponse.json(
+        {
+          error: "Code judging service unavailable. Please try again.",
+          status: "JUDGE_ERROR",
+        },
+        { status: 503 }
+      );
+    }
+
+    // Never award rewards unless every test passed.
+    const accepted =
+      r.status === "ACCEPTED" &&
+      r.passed === r.total &&
+      r.total === problem.testCases.length;
+
+    const finalStatus = accepted ? "ACCEPTED" : r.status;
+
+    // Store completed submission.
+    await db.submission.create({
+      data: {
+        userId: u.id,
+        problemId,
+        language,
+        code,
+        status: finalStatus,
+        passed: r.passed,
+        total: r.total,
+        executionTime: r.time,
+        memoryUsed: r.memory,
+      },
+    });
+
+    // Increment attempts only for completed evaluations.
+    const prog = await db.userProblem.upsert({
+      where: {
+        userId_problemId: {
+          userId: u.id,
+          problemId,
+        },
+      },
+      create: {
+        userId: u.id,
+        problemId,
+        attempts: 1,
+      },
+      update: {
+        attempts: {
+          increment: 1,
+        },
+      },
+    });
+
+    if (!accepted) {
+      return NextResponse.json({
+        status: finalStatus,
+        passed: r.passed,
+        total: r.total,
+        attempts: prog.attempts,
+      });
+    }
+
+    // Rewards are handled by the existing gamification engine.
+    const reward = await applySolve(u.id, problem);
+
+    return NextResponse.json({
+      status: "ACCEPTED",
+      passed: r.passed,
+      total: r.total,
+      attempts: prog.attempts,
+      ...reward,
+      nextProblem: await nextProblem(problem),
+    });
+
+  } catch (error) {
+    console.error("Submission processing error:", error);
+
+    return NextResponse.json(
+      { error: "Unable to process submission" },
+      { status: 500 }
+    );
+  }
 }
