@@ -1,114 +1,340 @@
-/**
- * Code execution layer.
- *
- * User code is NEVER executed inside the Next.js process. It is sent to a
- * sandboxed Judge0 instance (hosted on RapidAPI or self-hosted via Docker).
- * If JUDGE0_URL is not configured, a MOCK runner is used so the full game
- * loop can still be demoed offline.
- */
 
-export const LANGUAGES = {
-  python: { id: 71, label: "Python", monaco: "python" },
-  cpp: { id: 54, label: "C++", monaco: "cpp" },
-  java: { id: 62, label: "Java", monaco: "java" },
-} as const;
+const LANG: Record<string, number> = {
+  python: 71,
+  cpp: 54,
+  java: 62,
+};
 
-export type LangKey = keyof typeof LANGUAGES;
-
-export type CaseVerdict = "PASSED" | "WRONG_ANSWER" | "TIME_LIMIT_EXCEEDED" | "RUNTIME_ERROR" | "COMPILE_ERROR";
+export const supported = (language: string) =>
+  Object.prototype.hasOwnProperty.call(LANG, language);
 
 export type CaseResult = {
-  verdict: CaseVerdict;
+  passed: boolean;
+  status: string;
   stdout: string;
-  stderr: string;
   time: number | null;
   memory: number | null;
 };
 
-export type RunInput = { input: string; expected: string };
+type JudgeStatus =
+  | "ACCEPTED"
+  | "WRONG_ANSWER"
+  | "TIME_LIMIT"
+  | "COMPILE_ERROR"
+  | "RUNTIME_ERROR"
+  | "JUDGE_ERROR";
 
-export const isMock = () => !process.env.JUDGE0_URL;
+type JudgeResponse = {
+  token?: string;
+  status?: {
+    id?: number;
+    description?: string;
+  };
+  stdout?: string | null;
+  stderr?: string | null;
+  compile_output?: string | null;
+  message?: string | null;
+  time?: string | number | null;
+  memory?: number | null;
+};
 
-const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
-const unb64 = (s: string | null | undefined) => (s ? Buffer.from(s, "base64").toString("utf8") : "");
+const STATUS: Record<number, JudgeStatus> = {
+  3: "ACCEPTED",
+  4: "WRONG_ANSWER",
+  5: "TIME_LIMIT",
+  6: "COMPILE_ERROR",
+  7: "RUNTIME_ERROR",
+  8: "RUNTIME_ERROR",
+  9: "RUNTIME_ERROR",
+  10: "RUNTIME_ERROR",
+  11: "RUNTIME_ERROR",
+  12: "RUNTIME_ERROR",
+  13: "JUDGE_ERROR",
+  14: "RUNTIME_ERROR",
+};
 
-const norm = (s: string) =>
-  s
+const POLL_INTERVAL = 1000;
+const MAX_WAIT = 30000;
+
+function normalizeOutput(value: string | null | undefined) {
+  return (value ?? "")
     .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((l) => l.trimEnd())
-    .join("\n")
     .trim();
+}
 
-function headers() {
-  const h: Record<string, string> = { "Content-Type": "application/json" };
+function getHeaders() {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+
   if (process.env.JUDGE0_API_KEY) {
-    h["X-RapidAPI-Key"] = process.env.JUDGE0_API_KEY;
-    h["X-RapidAPI-Host"] = process.env.JUDGE0_API_HOST || "judge0-ce.p.rapidapi.com";
+    headers["X-RapidAPI-Key"] =
+      process.env.JUDGE0_API_KEY;
+
+    if (process.env.JUDGE0_API_HOST) {
+      headers["X-RapidAPI-Host"] =
+        process.env.JUDGE0_API_HOST;
+    }
   }
-  return h;
+
+  if (process.env.JUDGE0_AUTH_TOKEN) {
+    headers["X-Auth-Token"] =
+      process.env.JUDGE0_AUTH_TOKEN;
+  }
+
+  return headers;
 }
 
-async function runOne(lang: LangKey, code: string, tc: RunInput): Promise<CaseResult> {
-  const base = process.env.JUDGE0_URL!.replace(/\/$/, "");
-  const res = await fetch(`${base}/submissions?base64_encoded=true&wait=true&fields=*`, {
-    method: "POST",
-    headers: headers(),
-    body: JSON.stringify({
-      source_code: b64(code),
-      language_id: LANGUAGES[lang].id,
-      stdin: b64(tc.input),
-      cpu_time_limit: 3,
-      memory_limit: 128000,
-    }),
-    cache: "no-store",
-  });
-  if (!res.ok) {
-    throw new Error(`Judge0 responded ${res.status}: ${(await res.text()).slice(0, 200)}`);
+async function request(
+  url: string,
+  options: RequestInit = {}
+): Promise<JudgeResponse> {
+  let response: Response;
+
+  try {
+    response = await fetch(url, {
+      ...options,
+      headers: {
+        ...getHeaders(),
+        ...(options.headers ?? {}),
+      },
+      signal: AbortSignal.timeout(10000),
+      cache: "no-store",
+    });
+  } catch (error) {
+    throw new Error(
+      `Judge0 connection failed: ${
+        error instanceof Error
+          ? error.message
+          : "Unknown error"
+      }`
+    );
   }
-  const j = await res.json();
-  const stdout = unb64(j.stdout);
-  const stderr = unb64(j.stderr) || unb64(j.compile_output) || unb64(j.message);
-  const time = j.time != null ? Number(j.time) : null;
-  const memory = j.memory ?? null;
 
-  // Judge0 status ids: 3 accepted, 4 wrong answer, 5 TLE, 6 compile error, 7-12 runtime errors
-  const sid: number = j.status?.id;
-  let verdict: CaseVerdict;
-  if (sid === 6) verdict = "COMPILE_ERROR";
-  else if (sid === 5) verdict = "TIME_LIMIT_EXCEEDED";
-  else if (sid >= 7 && sid <= 14) verdict = "RUNTIME_ERROR";
-  else verdict = norm(stdout) === norm(tc.expected) ? "PASSED" : "WRONG_ANSWER";
+  if (!response.ok) {
+    const details = await response.text().catch(() => "");
 
-  return { verdict, stdout, stderr, time, memory };
+    throw new Error(
+      `Judge0 HTTP ${response.status}: ${details.slice(0, 300)}`
+    );
+  }
+
+  try {
+    return await response.json();
+  } catch {
+    throw new Error("Judge0 returned invalid JSON.");
+  }
 }
 
-function mockOne(code: string, starter: string, tc: RunInput): CaseResult {
-  const untouched = norm(code) === norm(starter);
-  const tooShort = code.replace(/\s/g, "").length < 20;
-  const ok = !untouched && !tooShort;
+async function createSubmission(
+  code: string,
+  languageId: number,
+  stdin: string,
+  expected: string
+): Promise<string> {
+  const baseUrl = process.env.JUDGE0_URL?.replace(/\/+$/, "");
+
+  if (!baseUrl) {
+    throw new Error("Judge0 is not configured.");
+  }
+
+  const result = await request(
+    `${baseUrl}/submissions?base64_encoded=false&wait=false`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        source_code: code,
+        language_id: languageId,
+        stdin,
+        expected_output: expected,
+        cpu_time_limit: 2,
+        memory_limit: 128000,
+      }),
+    }
+  );
+
+  if (!result.token) {
+    throw new Error("Judge0 did not return a submission token.");
+  }
+
+  return result.token;
+}
+
+async function getSubmission(
+  token: string
+): Promise<JudgeResponse> {
+  const baseUrl = process.env.JUDGE0_URL?.replace(/\/+$/, "");
+
+  if (!baseUrl) {
+    throw new Error("Judge0 is not configured.");
+  }
+
+  return request(
+    `${baseUrl}/submissions/${encodeURIComponent(token)}?base64_encoded=false&fields=stdout,stderr,compile_output,message,status,time,memory`
+  );
+}
+
+async function waitForResult(
+  token: string
+): Promise<JudgeResponse> {
+  const start = Date.now();
+
+  while (Date.now() - start < MAX_WAIT) {
+    const result = await getSubmission(token);
+
+    const statusId = result.status?.id;
+
+    if (typeof statusId !== "number") {
+      throw new Error("Invalid Judge0 execution status.");
+    }
+
+    // 1 = In Queue, 2 = Processing
+    if (statusId !== 1 && statusId !== 2) {
+      return result;
+    }
+
+    await new Promise((resolve) =>
+      setTimeout(resolve, POLL_INTERVAL)
+    );
+  }
+
+  throw new Error("Judge0 execution timed out while waiting for results.");
+}
+
+async function runOne(
+  code: string,
+  language: string,
+  stdin: string,
+  expected: string
+): Promise<CaseResult> {
+  if (!supported(language)) {
+    throw new Error(`Unsupported language: ${language}`);
+  }
+
+  const token = await createSubmission(
+    code,
+    LANG[language],
+    stdin,
+    expected
+  );
+
+  const result = await waitForResult(token);
+
+  const statusId = result.status?.id;
+
+  if (typeof statusId !== "number") {
+    throw new Error("Judge0 returned an invalid status.");
+  }
+
+  const status = STATUS[statusId];
+
+  if (!status) {
+    throw new Error(`Unknown Judge0 status: ${statusId}`);
+  }
+
+  if (status === "JUDGE_ERROR") {
+    throw new Error(
+      `Judge0 internal error: ${result.message ?? "Unknown error"}`
+    );
+  }
+
+  const stdout = result.stdout ?? "";
+
+  // Judge0 must report Accepted AND actual output must match.
+  const outputMatches =
+    normalizeOutput(stdout) === normalizeOutput(expected);
+
+  const passed =
+    status === "ACCEPTED" && outputMatches;
+
   return {
-    verdict: ok ? "PASSED" : "WRONG_ANSWER",
-    stdout: ok ? tc.expected : "",
-    stderr: "",
-    time: 0.01,
-    memory: 1024,
+    passed,
+    status: passed
+      ? "ACCEPTED"
+      : status === "ACCEPTED"
+        ? "WRONG_ANSWER"
+        : status,
+    stdout:
+      stdout ||
+      result.compile_output ||
+      result.stderr ||
+      result.message ||
+      "",
+    time:
+      result.time != null
+        ? Number(result.time)
+        : null,
+    memory:
+      result.memory != null
+        ? Number(result.memory)
+        : null,
   };
 }
 
-export async function runAll(lang: LangKey, code: string, starter: string, cases: RunInput[]) {
-  let results: CaseResult[];
-  if (isMock()) {
-    results = cases.map((c) => mockOne(code, starter, c));
-  } else {
-    results = await Promise.all(cases.map((c) => runOne(lang, code, c)));
+export async function judge(
+  code: string,
+  language: string,
+  cases: {
+    input: string;
+    expectedOutput: string;
+  }[]
+) {
+  if (!supported(language)) {
+    throw new Error(`Unsupported language: ${language}`);
   }
-  const passed = results.filter((r) => r.verdict === "PASSED").length;
-  const firstFail = results.find((r) => r.verdict !== "PASSED");
-  const status = !firstFail
-    ? ("ACCEPTED" as const)
-    : (firstFail.verdict as Exclude<CaseVerdict, "PASSED">);
-  const time = results.reduce((m, r) => Math.max(m, r.time ?? 0), 0);
-  const memory = results.reduce((m, r) => Math.max(m, r.memory ?? 0), 0);
-  return { results, passed, total: results.length, status, time, memory, mock: isMock() };
+
+  if (!code.trim()) {
+    throw new Error("Code cannot be empty.");
+  }
+
+  if (!cases.length) {
+    throw new Error(
+      "No test cases configured. Cannot accept submission."
+    );
+  }
+
+  const results: CaseResult[] = [];
+
+  // Execute ALL test cases, even after a failure.
+  // Infrastructure failures throw instead of producing WRONG_ANSWER.
+  for (const testCase of cases) {
+    const result = await runOne(
+      code,
+      language,
+      testCase.input,
+      testCase.expectedOutput
+    );
+
+    results.push(result);
+  }
+
+  const passed = results.filter(
+    (result) => result.passed
+  ).length;
+
+  const firstFail = results.find(
+    (result) => !result.passed
+  );
+
+  return {
+    results,
+    passed,
+    total: cases.length,
+
+    status: (
+      firstFail
+        ? firstFail.status
+        : "ACCEPTED"
+    ) as JudgeStatus,
+
+    time: Math.max(
+      0,
+      ...results.map((result) => result.time ?? 0)
+    ),
+
+    memory: Math.max(
+      0,
+      ...results.map((result) => result.memory ?? 0)
+    ),
+  };
 }
